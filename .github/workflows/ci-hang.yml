@@ -1,0 +1,121 @@
+name: Hang dump check
+on:
+  push:
+    branches: [ci-hang]
+permissions:
+  contents: read
+env:
+  BASE: 68208982f14ce1469d8c9f71d6e04771206e434a
+  FILE: crates/ui/base/src/native_dumps.rs
+  CARGO_TERM_COLOR: never
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, job: repo }
+          - { os: windows-latest, job: lint }
+          - { os: windows-latest, job: experiment }
+          - { os: windows-2022, job: experiment }
+          - { os: windows-11-arm, job: experiment }
+    name: ${{ matrix.job }} ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: ci
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: danieldaeschle/rusty-teams
+          ref: ${{ env.BASE }}
+          path: src
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+      - name: Apply the change
+        working-directory: src
+        run: git apply --whitespace=error ../ci/.github/workflows/change.patch && git diff --stat
+      - name: Format
+        if: matrix.job == 'lint'
+        working-directory: src
+        run: rustfmt --edition 2024 --check "$FILE"
+      - name: Clippy
+        if: matrix.job == 'lint' && !cancelled()
+        working-directory: src
+        run: cargo clippy -p app-base --all-targets
+      - name: Tests of the repo
+        if: matrix.job == 'repo'
+        working-directory: src
+        run: cargo test -p app-base --lib
+      - name: Build the experiment
+        if: matrix.job == 'experiment'
+        run: |
+          mkdir -p exp/src && cd exp
+          cat > Cargo.toml <<'T'
+          [package]
+          name = "hangexp"
+          version = "0.1.0"
+          edition = "2024"
+          [dependencies]
+          chrono = "0.4"
+          libc = "0.2"
+          tempfile = "3"
+          windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ProcessSnapshotting", "Win32_System_Kernel", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_Security"] }
+          [workspace]
+          T
+          cp ../ci/.github/workflows/main.rs src/main.rs
+          sed -e 's/^mod windows_impl/pub mod windows_impl/' \
+              -e 's/^    fn write_hang_dump/    pub fn write_hang_dump/' \
+              -e 's/^    const DUMP_TYPE/    pub const DUMP_TYPE/' \
+              -e 's/^    ) -> BOOL {/    ) -> BOOL { unsafe { windows::Win32::System::Threading::Sleep(slow_ms()) };/' \
+              -e 's/^    struct Snapshot/    pub fn slow_ms() -> u32 { std::env::var("SLOW_MS").map_or(0, |v| v.parse().unwrap()) }\n    struct Snapshot/' \
+              ../src/$FILE > src/gen.rs
+          cargo build
+          cargo test
+      - name: How long the other threads stand still
+        if: matrix.job == 'experiment' && !cancelled()
+        working-directory: exp
+        run: |
+          echo "fast disk"; ./target/debug/hangexp.exe gap out/a
+          echo "slow write"; SLOW_MS=20 ./target/debug/hangexp.exe gap out/b
+      - name: Nothing leaks
+        if: matrix.job == 'experiment' && !cancelled()
+        working-directory: exp
+        run: ./target/debug/hangexp.exe leak out/c
+      - name: A real hang, then a crash
+        if: matrix.job == 'experiment' && !cancelled()
+        working-directory: exp
+        timeout-minutes: 5
+        run: |
+          ./target/debug/hangexp.exe hang out/d || echo "exit $?"
+          cat out/d/crash.log; ls -la out/d/dumps
+      - name: A crash while the dump is written
+        if: matrix.job == 'experiment' && !cancelled()
+        working-directory: exp
+        timeout-minutes: 5
+        run: |
+          SLOW_MS=50 ./target/debug/hangexp.exe crash out/e || echo "exit $?"
+          cat out/e/crash.log; ls -la out/e/dumps
+      - name: Quit while the dump is written
+        if: matrix.job == 'experiment' && !cancelled()
+        working-directory: exp
+        timeout-minutes: 5
+        run: |
+          SLOW_MS=50 ./target/debug/hangexp.exe quit out/f || echo "exit $?"
+          ls -la out/f/dumps
+      - name: No copy of the process is left
+        if: matrix.job == 'experiment' && !cancelled()
+        shell: pwsh
+        run: |
+          Start-Sleep 2
+          $left = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'hangexp*' })
+          "left: $($left.Count)"
+          $left | Format-Table ProcessId, ParentProcessId, Name
+          Remove-Item exp/target/debug/hangexp.exe
+          if ($left.Count) { exit 1 }

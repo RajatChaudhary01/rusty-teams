@@ -1,0 +1,324 @@
+diff --git a/crates/ui/base/Cargo.toml b/crates/ui/base/Cargo.toml
+index 95f82ce3d..6fd8f5345 100644
+--- a/crates/ui/base/Cargo.toml
++++ b/crates/ui/base/Cargo.toml
+@@ -74,6 +74,7 @@ windows = { version = "0.62", features = [
+     "Win32_System_Console",
+     "Win32_System_DataExchange",
+     "Win32_System_Diagnostics_Debug",
++    "Win32_System_Diagnostics_ProcessSnapshotting",
+     "Win32_System_Kernel",
+     "Win32_System_Memory",
+     "Win32_System_Ole",
+diff --git a/crates/ui/base/src/native_dumps.rs b/crates/ui/base/src/native_dumps.rs
+index 7116bffbc..f67d6c89a 100644
+--- a/crates/ui/base/src/native_dumps.rs
++++ b/crates/ui/base/src/native_dumps.rs
+@@ -67,6 +67,7 @@ mod policy {
+ 
+ #[cfg(windows)]
+ mod windows_impl {
++    use std::ffi::c_void;
+     use std::fs::{self, File, OpenOptions};
+     use std::io::Write;
+     use std::os::windows::io::AsRawHandle;
+@@ -75,12 +76,21 @@ mod windows_impl {
+     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+     use std::time::{Duration, Instant, SystemTime};
+ 
+-    use windows::Win32::Foundation::HANDLE;
++    use windows::Win32::Foundation::{HANDLE, S_FALSE, WIN32_ERROR};
++    #[cfg(target_arch = "x86_64")]
++    use windows::Win32::System::Diagnostics::Debug::CONTEXT_ALL_AMD64 as CONTEXT_ALL;
++    #[cfg(target_arch = "aarch64")]
++    use windows::Win32::System::Diagnostics::Debug::CONTEXT_ALL_ARM64 as CONTEXT_ALL;
+     use windows::Win32::System::Diagnostics::Debug::{
+-        EXCEPTION_POINTERS, MINIDUMP_EXCEPTION_INFORMATION, MINIDUMP_TYPE,
+-        MiniDumpWithIndirectlyReferencedMemory, MiniDumpWithThreadInfo,
++        EXCEPTION_POINTERS, IsProcessSnapshotCallback, MINIDUMP_CALLBACK_INFORMATION,
++        MINIDUMP_CALLBACK_INPUT, MINIDUMP_CALLBACK_OUTPUT, MINIDUMP_EXCEPTION_INFORMATION,
++        MINIDUMP_TYPE, MiniDumpWithIndirectlyReferencedMemory, MiniDumpWithThreadInfo,
+         MiniDumpWithUnloadedModules, MiniDumpWriteDump, SetUnhandledExceptionFilter,
+     };
++    use windows::Win32::System::Diagnostics::ProcessSnapshotting::{
++        HPSS, PSS_CAPTURE_THREAD_CONTEXT, PSS_CAPTURE_THREADS, PSS_CAPTURE_VA_CLONE,
++        PSS_CREATE_USE_VM_ALLOCATIONS, PssCaptureSnapshot, PssFreeSnapshot,
++    };
+     use windows::Win32::System::Threading::{
+         GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId,
+     };
+@@ -92,6 +102,11 @@ mod windows_impl {
+     const HANG_THRESHOLD: Duration = Duration::from_secs(10);
+     const MAX_DUMP_FILES: usize = 5;
+     const WATCHDOG_INTERVAL: Duration = Duration::from_secs(1);
++    const DUMP_TYPE: MINIDUMP_TYPE = MINIDUMP_TYPE(
++        MiniDumpWithThreadInfo.0
++            | MiniDumpWithUnloadedModules.0
++            | MiniDumpWithIndirectlyReferencedMemory.0,
++    );
+ 
+     struct Paths {
+         directory: PathBuf,
+@@ -151,10 +166,88 @@ mod windows_impl {
+             let Some(stalled_for) = detector.observe(heartbeat_age()) else {
+                 continue;
+             };
+-            if let Some(file_name) = write_dump("hang", None) {
+-                append_crash_log(&format!("hang {}s dump {file_name}", stalled_for.as_secs()));
++            report_hang(stalled_for);
++        }
++    }
++
++    fn report_hang(stalled_for: Duration) {
++        let Some(paths) = PATHS.get() else {
++            return;
++        };
++        if WRITING.swap(true, Ordering::SeqCst) {
++            return;
++        }
++        let written = write_hang_dump(&paths.directory);
++        WRITING.store(false, Ordering::SeqCst);
++        let result = match written {
++            Ok(file_name) => format!("dump {file_name}"),
++            Err(error) => format!("no dump: {error}"),
++        };
++        append_crash_log(&format!("hang {}s {result}", stalled_for.as_secs()));
++    }
++
++    struct Snapshot(HPSS);
++
++    impl Snapshot {
++        fn of_this_process() -> windows::core::Result<Self> {
++            let mut snapshot = HPSS::default();
++            // The stalled thread may hold the lock of the heap, so the capture must not use it.
++            let status = unsafe {
++                PssCaptureSnapshot(
++                    GetCurrentProcess(),
++                    PSS_CAPTURE_VA_CLONE
++                        | PSS_CAPTURE_THREADS
++                        | PSS_CAPTURE_THREAD_CONTEXT
++                        | PSS_CREATE_USE_VM_ALLOCATIONS,
++                    Some(CONTEXT_ALL.0),
++                    &mut snapshot,
++                )
++            };
++            WIN32_ERROR(status).ok()?;
++            Ok(Self(snapshot))
++        }
++    }
++
++    impl Drop for Snapshot {
++        fn drop(&mut self) {
++            unsafe { PssFreeSnapshot(GetCurrentProcess(), self.0) };
++        }
++    }
++
++    // MiniDumpWriteDump suspends every other thread of the process it reads until the file is
++    // written. The app may still recover from a hang, so the dump reads a snapshot instead.
++    fn write_hang_dump(directory: &Path) -> std::io::Result<String> {
++        let snapshot = Snapshot::of_this_process()?;
++        let (file_name, file) = create_dump_file(directory, "hang")?;
++        let callback = MINIDUMP_CALLBACK_INFORMATION {
++            CallbackRoutine: Some(read_from_snapshot),
++            CallbackParam: std::ptr::null_mut(),
++        };
++        unsafe {
++            MiniDumpWriteDump(
++                HANDLE(snapshot.0.0),
++                GetCurrentProcessId(),
++                HANDLE(file.as_raw_handle()),
++                DUMP_TYPE,
++                None,
++                None,
++                Some(&callback),
++            )
++        }?;
++        Ok(file_name)
++    }
++
++    unsafe extern "system" fn read_from_snapshot(
++        _parameter: *mut c_void,
++        input: *const MINIDUMP_CALLBACK_INPUT,
++        output: *mut MINIDUMP_CALLBACK_OUTPUT,
++    ) -> BOOL {
++        unsafe {
++            if (*input).CallbackType == IsProcessSnapshotCallback.0 as u32 {
++                (*output).Anonymous.Status = S_FALSE;
+             }
+         }
++        BOOL(1)
+     }
+ 
+     unsafe extern "system" fn exception_filter(pointers: *const EXCEPTION_POINTERS) -> i32 {
+@@ -165,22 +258,26 @@ mod windows_impl {
+                 .map(|record| record.ExceptionCode.0)
+                 .unwrap_or_default()
+         };
+-        if let Some(file_name) = write_dump("crash", Some(pointers)) {
+-            append_crash_log(&format!("native crash 0x{code:08x} dump {file_name}"));
+-        }
++        let result = describe(write_dump("crash", Some(pointers)));
++        append_crash_log(&format!("native crash 0x{code:08x} {result}"));
+         EXCEPTION_CONTINUE_SEARCH
+     }
+ 
+     extern "C" fn abort_handler(_signal: i32) {
+-        if let Some(file_name) = write_dump("abort", None) {
+-            append_crash_log(&format!("abort dump {file_name}"));
+-        }
++        let result = describe(write_dump("abort", None));
++        append_crash_log(&format!("abort {result}"));
+         unsafe {
+             libc::signal(libc::SIGABRT, libc::SIG_DFL);
+             libc::abort();
+         }
+     }
+ 
++    // The app can crash while the dump of a hang is still being written. That crash gets no dump
++    // of its own, but it must not go unnoticed.
++    fn describe(file_name: Option<String>) -> String {
++        file_name.map_or_else(|| "no dump".to_owned(), |name| format!("dump {name}"))
++    }
++
+     fn write_dump(prefix: &str, pointers: Option<*const EXCEPTION_POINTERS>) -> Option<String> {
+         let paths = PATHS.get()?;
+         if WRITING.swap(true, Ordering::SeqCst) {
+@@ -196,12 +293,7 @@ mod windows_impl {
+         prefix: &str,
+         pointers: Option<*const EXCEPTION_POINTERS>,
+     ) -> Option<String> {
+-        prune_dumps(&paths.directory);
+-        let file_name = format!(
+-            "{prefix}-{}.dmp",
+-            chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
+-        );
+-        let file = File::create(paths.directory.join(&file_name)).ok()?;
++        let (file_name, file) = create_dump_file(&paths.directory, prefix).ok()?;
+         let mut exception_information = pointers.map(|pointers| MINIDUMP_EXCEPTION_INFORMATION {
+             ThreadId: unsafe { GetCurrentThreadId() },
+             ExceptionPointers: pointers as *mut EXCEPTION_POINTERS,
+@@ -210,17 +302,12 @@ mod windows_impl {
+         let exception_parameter = exception_information
+             .as_mut()
+             .map(|information| information as *const MINIDUMP_EXCEPTION_INFORMATION);
+-        let dump_type = MINIDUMP_TYPE(
+-            MiniDumpWithThreadInfo.0
+-                | MiniDumpWithUnloadedModules.0
+-                | MiniDumpWithIndirectlyReferencedMemory.0,
+-        );
+         let written = unsafe {
+             MiniDumpWriteDump(
+                 GetCurrentProcess(),
+                 GetCurrentProcessId(),
+                 HANDLE(file.as_raw_handle()),
+-                dump_type,
++                DUMP_TYPE,
+                 exception_parameter,
+                 None,
+                 None,
+@@ -229,6 +316,16 @@ mod windows_impl {
+         written.ok().map(|_| file_name)
+     }
+ 
++    fn create_dump_file(directory: &Path, prefix: &str) -> std::io::Result<(String, File)> {
++        prune_dumps(directory);
++        let file_name = format!(
++            "{prefix}-{}.dmp",
++            chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
++        );
++        let file = File::create(directory.join(&file_name))?;
++        Ok((file_name, file))
++    }
++
+     fn prune_dumps(directory: &Path) {
+         let Ok(entries) = fs::read_dir(directory) else {
+             return;
+@@ -271,6 +368,88 @@ mod windows_impl {
+             );
+         }
+     }
++
++    #[cfg(test)]
++    mod tests {
++        use std::sync::mpsc;
++
++        use windows::Win32::Foundation::{
++            CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, WAIT_OBJECT_0,
++        };
++        use windows::Win32::System::Diagnostics::ProcessSnapshotting::{
++            PSS_QUERY_VA_CLONE_INFORMATION, PSS_VA_CLONE_INFORMATION, PssQuerySnapshot,
++        };
++        use windows::Win32::System::Threading::WaitForSingleObject;
++
++        use super::*;
++
++        fn thread_ids(dump: &[u8]) -> Vec<u32> {
++            const THREAD_LIST_STREAM: u32 = 3;
++            const THREAD_SIZE: usize = 48;
++            let number = |offset: usize| {
++                u32::from_le_bytes(dump[offset..offset + 4].try_into().expect("4 bytes"))
++            };
++            assert_eq!(&dump[..4], b"MDMP");
++            let directory = number(12) as usize;
++            let list = (0..number(8) as usize)
++                .map(|index| directory + index * 12)
++                .find(|entry| number(*entry) == THREAD_LIST_STREAM)
++                .map(|entry| number(entry + 8) as usize)
++                .expect("a list of threads");
++            (0..number(list) as usize)
++                .map(|index| number(list + 4 + index * THREAD_SIZE))
++                .collect()
++        }
++
++        #[test]
++        fn a_hang_dump_shows_the_other_threads() {
++            let directory = tempfile::tempdir().expect("temp dir");
++            let (started, thread_id) = mpsc::channel();
++            let (stop, stopped) = mpsc::channel::<()>();
++            let stalled = std::thread::spawn(move || {
++                let _ = started.send(unsafe { GetCurrentThreadId() });
++                let _ = stopped.recv();
++            });
++            let stalled_id = thread_id.recv().expect("thread id");
++
++            let file_name = write_hang_dump(directory.path()).expect("a dump");
++
++            drop(stop);
++            stalled.join().expect("thread");
++            let dump = fs::read(directory.path().join(file_name)).expect("dump file");
++            assert!(thread_ids(&dump).contains(&stalled_id));
++        }
++
++        #[test]
++        fn the_copy_of_the_process_is_gone_after_the_dump() {
++            let snapshot = Snapshot::of_this_process().expect("a snapshot");
++            let mut copy = PSS_VA_CLONE_INFORMATION::default();
++            let mut process = HANDLE::default();
++            unsafe {
++                let status = PssQuerySnapshot(
++                    snapshot.0,
++                    PSS_QUERY_VA_CLONE_INFORMATION,
++                    (&raw mut copy).cast(),
++                    size_of::<PSS_VA_CLONE_INFORMATION>() as u32,
++                );
++                WIN32_ERROR(status).ok().expect("the copy");
++                DuplicateHandle(
++                    GetCurrentProcess(),
++                    copy.VaCloneHandle,
++                    GetCurrentProcess(),
++                    &mut process,
++                    0,
++                    false,
++                    DUPLICATE_SAME_ACCESS,
++                )
++                .expect("a handle");
++            }
++            drop(snapshot);
++            let ended = unsafe { WaitForSingleObject(process, 10_000) };
++            unsafe { CloseHandle(process) }.expect("close");
++            assert_eq!(ended, WAIT_OBJECT_0);
++        }
++    }
+ }
+ 
+ #[cfg(test)]
